@@ -702,9 +702,8 @@ void recalculate() {
 	current_search.toUTF8String(upper);
 	std::string find = toLower(upper);
 	
-	auto mp = MathParser();
-	auto state = mp.setup();
-	auto res = mp.RunLine(upper, state);
+	auto state = MathParser::setup();
+	auto res = MathParser::evaluate(upper, state);
 	
 	if (res.worked){
 		Entry e;

@@ -1,6 +1,7 @@
-# ninja log v7
-149	3733	8130909654454344	CMakeFiles/StartWizard.dir/text_renderer.cpp.obj	8dc9c40ecf6eeea9
-28	3386	8139817155874500	CMakeFiles/StartWizard.dir/startwizard.cpp.obj	6789960554779dd7
-3387	4256	8139817189455761	StartWizard.exe	c4318e362224a9
-22	3616	8139820172210311	CMakeFiles/StartWizard.dir/startwizard.cpp.obj	6789960554779dd7
-3617	4495	8139820208152884	StartWizard.exe	c4318e362224a9
+# ninja log v5
+1596	3668	8185795424845672	StartWizard.exe	ff7126eb2895966e
+4	1596	8185795421223707	CMakeFiles/StartWizard.dir/startwizard.cpp.obj	949248bd4a7723f0
+15	1063	8185795415932905	CMakeFiles/StartWizard.dir/text_renderer.cpp.obj	e7ce5e9d23ffa71c
+15	1050	8185797454394775	CMakeFiles/StartWizard.dir/text_renderer.cpp.obj	6f3919754a7fce07
+3	2436	8185797468181321	CMakeFiles/StartWizard.dir/startwizard.cpp.obj	429cfd35c123f7d1
+2436	4069	8185797469670650	StartWizard.exe	d52411aeab180c0f
