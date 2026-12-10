@@ -25,6 +25,9 @@ namespace fs = std::filesystem;
 #include <shobjidl.h>
 #include <vector>
 #include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <thread>
 #include <cwctype>
 
 #include <shellapi.h>
@@ -140,7 +143,11 @@ struct App {
 	std::wstring exe;
 	std::string name_str;
 	std::wstring aumid;
-	GLuint textureID;
+	GLuint textureID = 0;
+	// Icon pixels captured on the loader thread; turned into a GL texture on the render thread.
+	int iconWidth = 0;
+	int iconHeight = 0;
+	std::vector<uint32_t> iconPixels;
 };
 
 struct WindowInfo {
@@ -207,8 +214,9 @@ void setWindows(bool win) {
 	}
 }
 
-GLuint HBitmapToTexture(HBITMAP hBitmap) {
-	if (!hBitmap) return 0;
+// GDI only, safe to run on the icon loader thread.
+void HBitmapToPixels(HBITMAP hBitmap, std::vector<uint32_t>& outPixels, int& outWidth, int& outHeight) {
+	if (!hBitmap) return;
 
 	BITMAP bm;
 	GetObject(hBitmap, sizeof(bm), &bm);
@@ -239,10 +247,19 @@ GLuint HBitmapToTexture(HBITMAP hBitmap) {
 		}
 	}
 
+	outPixels = std::move(pixels);
+	outWidth = bm.bmWidth;
+	outHeight = bm.bmHeight;
+}
+
+// GL calls, must run on the render thread.
+GLuint PixelsToTexture(const uint32_t* pixels, int width, int height) {
+	if (!pixels || width <= 0 || height <= 0) return 0;
+
 	GLuint textureID;
 	glGenTextures(1, &textureID);
 	glBindTexture(GL_TEXTURE_2D, textureID);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, bm.bmWidth, bm.bmHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 	
@@ -455,16 +472,15 @@ std::wstring ResolveAUMIDPath(const std::wstring& aumid) {
 	return normalizePath(result);
 }
 
-void GetAllApps() {
-	for (auto& app : apps) {
-		if (app.textureID != 0) {
-			glDeleteTextures(1, &app.textureID);
-		}
-	}
-	apps.clear();
+// Runs on the icon loader thread: enumerates apps and captures icon pixels.
+// No GL calls here; texture upload happens in PollAppLoad() on the render thread.
+std::vector<App> LoadApps(int iconSize) {
+	std::vector<App> result;
+
+	if (iconSize <= 0) iconSize = 32;
 
 	HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-	if (FAILED(hr)) return;
+	if (FAILED(hr)) return result;
 
 	PROPERTYKEY PKEY_AUMI = { {0x9F4C2855,0x9F79,0x4B39,{0xA8,0xD0,0xE1,0xD4,0x2D,0xE1,0xD5,0xF3}}, 5 };
 
@@ -541,15 +557,11 @@ void GetAllApps() {
 			if (SUCCEEDED(SHCreateItemFromParsingName(a.exe.c_str(), NULL, IID_PPV_ARGS(&pItem)))) {
 				IShellItemImageFactory* pImageFactory = nullptr;
 				if (SUCCEEDED(pItem->QueryInterface(IID_PPV_ARGS(&pImageFactory)))) {
-					int iconSize = TextRenderer::get_text_height();
-					if (iconSize <= 0) iconSize = 32;
 					SIZE size = { iconSize, iconSize };
 					HBITMAP hBitmap;
 					if (SUCCEEDED(pImageFactory->GetImage(size, SIIGBF_ICONONLY, &hBitmap))) {
-						a.textureID = HBitmapToTexture(hBitmap);
+						HBitmapToPixels(hBitmap, a.iconPixels, a.iconWidth, a.iconHeight);
 						DeleteObject(hBitmap);
-					} else {
-						a.textureID = 0;
 					}
 					pImageFactory->Release();
 				}
@@ -557,7 +569,7 @@ void GetAllApps() {
 			}
 
 			seenNames.insert(name_str);
-			apps.push_back(a);
+			result.push_back(a);
 		}
 	}
 
@@ -610,19 +622,17 @@ void GetAllApps() {
 
 				IShellItemImageFactory* pImageFactory = nullptr;
 				if (SUCCEEDED(pItem->QueryInterface(IID_PPV_ARGS(&pImageFactory)))) {
-					int iconSize = TextRenderer::get_text_height();
-					if (iconSize <= 0) iconSize = 32;
 					SIZE size = { iconSize, iconSize };
 					HBITMAP hBitmap;
 					if (SUCCEEDED(pImageFactory->GetImage(size, SIIGBF_ICONONLY, &hBitmap))) {
-						a.textureID = HBitmapToTexture(hBitmap);
+						HBitmapToPixels(hBitmap, a.iconPixels, a.iconWidth, a.iconHeight);
 						DeleteObject(hBitmap);
 					}
 					pImageFactory->Release();
 				}
 
 				seenNames.insert(a.name_str);
-				apps.push_back(a);
+				result.push_back(a);
 				pItem->Release();
 			}
 			pEnum->Release();
@@ -631,6 +641,61 @@ void GetAllApps() {
 	}
 
 	CoUninitialize();
+
+	return result;
+}
+
+std::vector<App> pendingApps;
+std::mutex pendingAppsMutex;
+std::atomic<bool> appsLoading{false};
+std::atomic<bool> appsReady{false};
+
+void recalculate();
+
+// Kicks off app enumeration + icon capture on a background thread. The shell
+// icon extraction (IShellItemImageFactory::GetImage) can take seconds after a
+// monitor/DPI change, so it must not run on the UI thread.
+void StartAppLoad() {
+	bool expected = false;
+	if (!appsLoading.compare_exchange_strong(expected, true)) return;
+
+	int iconSize = TextRenderer::get_text_height();
+	if (iconSize <= 0) iconSize = 32;
+
+	std::thread([iconSize]{
+		std::vector<App> loaded = LoadApps(iconSize);
+		{
+			std::lock_guard<std::mutex> lock(pendingAppsMutex);
+			pendingApps = std::move(loaded);
+		}
+		appsReady = true;
+		appsLoading = false;
+	}).detach();
+}
+
+// Call from the render thread each frame; uploads newly loaded icons to GL
+// and refreshes the results with the fresh app list.
+void PollAppLoad() {
+	if (!appsReady) return;
+	appsReady = false;
+
+	std::vector<App> loaded;
+	{
+		std::lock_guard<std::mutex> lock(pendingAppsMutex);
+		loaded.swap(pendingApps);
+	}
+
+	for (auto& app : apps) {
+		if (app.textureID != 0) {
+			glDeleteTextures(1, &app.textureID);
+		}
+	}
+	apps = std::move(loaded);
+	for (auto& app : apps) {
+		app.textureID = PixelsToTexture(app.iconPixels.data(), app.iconWidth, app.iconHeight);
+	}
+
+	recalculate();
 }
 
 bool fuzzySearch(std::string inraw, std::string find) {
@@ -1053,7 +1118,7 @@ void setSizes() {
 	if (!monitor) {
 		TextRenderer::set_font_size(FONT_SIZE);
 		TextRenderer::init_font(FONT_PATH);
-		GetAllApps();
+		StartAppLoad();
 		return;
 	}
 	
@@ -1072,7 +1137,7 @@ void setSizes() {
 		std::cout << "Font size: " << FONT_SIZE << "\n";
 		TextRenderer::set_font_size(FONT_SIZE);
 		TextRenderer::init_font(FONT_PATH);
-		GetAllApps();
+		StartAppLoad();
 	}
 	
 	if (RAD_SMALL < 5) {
@@ -1787,6 +1852,8 @@ int main() {
 		}
 		
 		glfwPollEvents();
+		
+		PollAppLoad();
 		
 		if (recalculating) {
 			recalculate();
